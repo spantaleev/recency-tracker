@@ -21,29 +21,55 @@ async function until(check, milliseconds = 5000) {
  const end = Date.now() + milliseconds;
  while (!(await check())) { assert(Date.now() < end, 'Timed out waiting for expected behavior'); await delay(10); }
 }
-async function freePort() { const s=net.createServer(); s.listen(0,'127.0.0.1');await once(s,'listening');const p=s.address().port;await new Promise(r=>s.close(r));return p; }
+// Probing for free ports leaves a window before the server binds them, in which another socket
+// (such as one of this suite's own outbound connections) can take them. start() therefore
+// retries with fresh ports when the server reports EADDRINUSE.
+async function freePorts(host) {
+ const servers=[];
+ try {
+  for(let i=0;i<2;i++){const s=net.createServer();servers.push(s);s.listen(0,host);await once(s,'listening');}
+  return servers.map(s=>s.address().port);
+ } finally {await Promise.all(servers.map(s=>new Promise(r=>s.close(()=>r()))));}
+}
+const addressInUse=/EADDRINUSE|Address already in use/;
 async function fixture(t, {limits, filesystem=true, listenerHost='127.0.0.1', allowedOrigins, overrideOrigins} = {}) {
  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'recency-contract-'));
  const storage=path.join(directory,'data');await fs.mkdir(storage);
- const config={publisher:{ip:listenerHost,port:await freePort(),secret:'overridden'},subscriber:{ip:listenerHost,port:await freePort(),...(allowedOrigins===undefined?{}:{allowedOrigins})},persister:{type:filesystem?'filesystem':'none',memory:{maxItems:2},filesystem:{storagePath:storage}},...(limits?{limits}:{})};
- const configFile=path.join(directory,'config.json');await fs.writeFile(configFile,JSON.stringify(config));
- let child; const sockets=[];
- const pub=`http://${listenerHost}:${config.publisher.port}`,sub=`http://${listenerHost}:${config.subscriber.port}`;
+ const config={publisher:{ip:listenerHost,port:0,secret:'overridden'},subscriber:{ip:listenerHost,port:0,...(allowedOrigins===undefined?{}:{allowedOrigins})},persister:{type:filesystem?'filesystem':'none',memory:{maxItems:2},filesystem:{storagePath:storage}},...(limits?{limits}:{})};
+ const configFile=path.join(directory,'config.json');
+ let child,pub,sub; const sockets=[];
+ async function choosePorts() {
+  [config.publisher.port,config.subscriber.port]=await freePorts('127.0.0.1');await fs.writeFile(configFile,JSON.stringify(config));
+  pub=`http://${listenerHost}:${config.publisher.port}`;sub=`http://${listenerHost}:${config.subscriber.port}`;
+ }
+ await choosePorts();
  async function start(selected=implementation) {
+  for(let attempt=1;;attempt++) {
+   const logs=await spawnServer(selected);if(logs===undefined)return;
+   assert(addressInUse.test(logs)&&attempt<5,logs);await choosePorts();
+  }
+ }
+ // Resolves undefined once the server answers, or with its logs if it exited first.
+ async function spawnServer(selected) {
   const command=selected==='node'?process.execPath:path.join(root,'rust/target/debug/recency-tracker');
   const env={...process.env,RECENCY_TRACKER_CONFIG:configFile,RECENCY_TRACKER_PUBLISHER_SECRET:secret};
   delete env.RECENCY_TRACKER_SUBSCRIBER_ALLOWED_ORIGINS;
   if(overrideOrigins!==undefined)env.RECENCY_TRACKER_SUBSCRIBER_ALLOWED_ORIGINS=JSON.stringify(overrideOrigins);
   child=spawn(command,selected==='node'?['bin/server']:[],{cwd:selected==='node'?nodeRoot:root,env,stdio:['ignore','ignore','pipe']});
   let logs='';child.stderr.on('data',d=>{logs=(logs+d).slice(-4000);});
-  await until(async()=>{assert.equal(child.exitCode,null,logs);try{return (await fetch(pub+'/ping',timeout())).ok;}catch{return false;}});
+  const exited=new AbortController(),closed=once(child,'close').catch(e=>{logs+=String(e);});child.once('exit',()=>exited.abort());child.once('error',()=>exited.abort());
+  // Both listeners must answer as this server, not merely accept connections: another process may hold a port.
+  const answers=async(url,body)=>{const r=await fetch(url+'/ping',{signal:AbortSignal.any([timeout().signal,exited.signal])});return r.ok&&await r.text()===body;};
+  let ready=false;
+  await until(async()=>{if(exited.signal.aborted)return true;try{return ready=await answers(pub,'publisher server up')&&await answers(sub,'subscriber server up');}catch{return false;}});
+  if(ready)return undefined;await closed;child=null;return logs;
  }
  async function stop() {if(child&&child.exitCode===null){const exited=once(child,'exit',timeout());child.kill('SIGTERM');const[code,signal]=await exited;assert.equal(signal,null);assert.equal(code,0);}child=null;}
  t.after(async()=>{for(const s of sockets)s.terminate();try{await stop();}finally{await fs.rm(directory,{recursive:true,force:true});}});
  await start();
  async function connect(options) {const socket=new WebSocket(sub.replace('http:','ws:')+'/subscribe',options);sockets.push(socket);socket.on('error',()=>{});const messages=[];socket.on('message',d=>messages.push(JSON.parse(d)));await once(socket,'open',timeout());return {socket,messages,send:m=>socket.send(JSON.stringify(m))};}
  async function publish(resource,version,data={}) {const r=await fetch(pub+'/publish',{method:'POST',body:new URLSearchParams({secret,resource,version,data:JSON.stringify(data)}),...timeout()});assert.equal(r.status,200);assert.deepEqual(await r.json(),{ok:true});}
- return {pub,sub,connect,publish,start,stop,storage,configFile,config};
+ return {get pub(){return pub;},get sub(){return sub;},connect,publish,start,stop,storage,configFile,config};
 }
 
 test('health, client asset, authentication and ordinary publisher errors',async t=>{
